@@ -133,6 +133,8 @@ html.auth-required .toast{z-index:310}
 .menu .recent-d{font-size:11px;color:var(--muted)}
 .proj{flex:1;min-width:110px}
 .proj input{width:100%;max-width:460px;background:var(--input);border:1px solid var(--line);border-radius:9px;padding:8px 11px;color:var(--text);font-weight:600;font-size:13px;outline:none}
+.save-state{flex:none;min-width:82px;font-size:12px;font-weight:600;color:var(--muted);white-space:nowrap}
+.save-state[hidden]{display:none}
 .proj input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(245,158,11,.18)}
 .btn{border:1px solid var(--line);background:var(--panel);color:var(--text);padding:8px 12px;border-radius:9px;font-weight:600;font-size:13px;display:inline-flex;align-items:center;gap:7px;white-space:nowrap}
 .btn:hover{border-color:var(--line2)}
@@ -1731,6 +1733,7 @@ html.admin-boot #adminPage{display:block}
   <button class="btn small" id="btnProjects" title="Projects — new project and your recent projects saved to your account">Projects</button>
   <button class="btn small acct-btn" id="btnAccount" title="Account — sign in to save designs to your account">Sign in</button>
   <div class="proj"><input id="projectName" value="Main Stage — LED Layout" aria-label="Project name"/></div>
+  <span class="save-state" id="saveState" aria-live="polite" hidden></span>
   <div class="view-toggle" role="group" aria-label="View — 2D or 3D">
     <button id="btnView2D" class="on" aria-pressed="true" title="2D view — the front-elevation layout: cabling, ports and the PNG export">2D View</button>
     <button id="btnView3D" aria-pressed="false" title="3D view — the same layout standing on the stage">3D View</button>
@@ -17244,7 +17247,7 @@ function fileRecentRender(){
   }
   box.innerHTML='<div class="menu-note">Loading…</div>';
   var url=SUPABASE_URL+"/rest/v1/designs?owner_id=eq."+encodeURIComponent(authUser.id)+"&order=updated_at.desc&limit=10&select=id,title,updated_at,layout,thumbnail";
-  supaFetch(url,{method:"GET",headers:authHeaders()},15000).then(function(res){
+  designsFetch(url,{method:"GET",headers:authHeaders()},15000).then(function(res){
     if(!res.ok)throw new Error("recent "+res.status);
     return res.json();
   }).then(function(rows){
@@ -17302,20 +17305,45 @@ function doSaveAs(title){
   if(!(typeof authUser!=="undefined"&&authUser&&authUser.id)&&!planCanLedx()){ledxLockedNotice(); return}
   saveAsAdoptTitle(title);
   if(typeof authUser!=="undefined"&&authUser&&authUser.id){
-    var now=new Date().toISOString();
-    supaFetch(SUPABASE_URL+"/rest/v1/designs",{method:"POST",headers:authHeaders({"Prefer":"return=representation"}),body:JSON.stringify({owner_id:authUser.id,title:title,layout:layoutDataObject(),updated_at:now})},20000)
-      .then(function(res){
-        if(!res.ok)throw new Error("save as "+res.status);
-        return res.json();
-      }).then(function(rows){
-        var row=(Array.isArray(rows)&&rows.length)?rows[0]:null;
-        if(row&&row.id)currentProjectId=row.id;
-        projMarkSaved();
-        toast("Saved as a new project: \u201C"+title+"\u201D.");
-      }).catch(function(){
-        if(saveJson()){projMarkSaved(); toast("Couldn't save to your account — saved \u201C"+title+"\u201D as a .ledx file instead.")}
-      });
-    return;
+    var userId=authUser.id;
+    var data=layoutDataObject();
+    projEpoch++;
+    var epoch=projEpoch;
+    cloudAutosaveCancel();
+    saveStateSet("Saving…");
+    return queueDesignsMutation(function(){
+      if(!authUser||authUser.id!==userId)throw new Error("save as account changed");
+      var now=new Date().toISOString();
+      return designsFetch(SUPABASE_URL+"/rest/v1/designs?select=id",{method:"POST",headers:authHeaders({"Prefer":"return=representation"}),body:JSON.stringify({owner_id:userId,title:title,layout:data,updated_at:now})},20000)
+        .then(function(res){
+          if(!res.ok)throw new Error("save as "+res.status);
+          return res.json();
+        }).then(function(rows){
+          var row=(Array.isArray(rows)&&rows.length)?rows[0]:null;
+          if(!row||!row.id)throw new Error("save as no row");
+          if(epoch===projEpoch&&authUser&&authUser.id===userId){
+            currentProjectId=row.id;
+            projMarkSaved(data);
+            saveStateAfterCloudSave();
+          }
+          toast("Saved as a new project: \u201C"+title+"\u201D.");
+          return true;
+        });
+    }).catch(function(){
+      if(epoch!==projEpoch||!authUser||authUser.id!==userId){
+        toast("Couldn't save to your account: \u201C"+title+"\u201D.");
+        return false;
+      }
+      /* A .ledx fallback is only a backup copy: the account save
+         did not happen, so the browser draft stays and the layout
+         stays unsaved until a real account save succeeds. */
+      autosaveKeepDraft();
+      try{cloudNotSavedSnap=JSON.stringify(layoutDataObject())}catch(e){cloudNotSavedSnap=null}
+      saveStateSet("Not saved");
+      cloudAutosaveSchedule(60000);
+      if(saveJson())toast("Couldn't save to your account — saved \u201C"+title+"\u201D as a .ledx file instead.");
+      return false;
+    });
   }
   if(saveJson()){projMarkSaved(); toast("Saved as \u201C"+title+"\u201D — downloaded as a .ledx file.")}
 }
@@ -17869,6 +17897,9 @@ var authProfileChecking=false;
 var authProfileDraft=null;
 var authProfileFormFor="";
 var authProfileError="";
+var authRefreshTimer=null;
+var authRefreshInFlight=null;
+var authRefreshInFlightToken=null;
 function authAdminVisible(){
   try{
     if(typeof isAdminPath==="function"&&isAdminPath())return true;
@@ -17903,6 +17934,7 @@ function authStoreSession(s){
     if(s&&s.access_token)localStorage.setItem(AUTH_STORE_KEY,JSON.stringify(s));
     else localStorage.removeItem(AUTH_STORE_KEY);
   }catch(e){}
+  authScheduleRefresh();
 }
 function authReadStored(){
   try{var raw=localStorage.getItem(AUTH_STORE_KEY); return raw?JSON.parse(raw):null}catch(e){return null}
@@ -17935,7 +17967,14 @@ function authSetUser(u){
      that just became known (anonymous until this moment). */
   if(typeof visitLinkUser==="function")visitLinkUser();
 }
-function authSignOutLocal(){authStoreSession(null); authSetUser(null); currentProjectId=null}
+function authSignOutLocal(){
+  authStoreSession(null);
+  authSetUser(null);
+  currentProjectId=null;
+  projEpoch++;
+  cloudAutosaveCancel();
+  saveStateSet("");
+}
 function authErrorText(err,status){
   var m=String((err&&(err.msg||err.message||err.error_description||err.error))||"");
   var low=m.toLowerCase();
@@ -17962,11 +18001,97 @@ function authFetchUser(){
     return res.json();
   });
 }
+/* Keep the stored session fresh for as long as the tab is open.
+   Supabase access tokens expire after about an hour; before this,
+   expires_at was stored but never checked during a session, so a
+   Save after a long design session was rejected as expired. The
+   timer fires five minutes before expiry (or shortly after load
+   for a session already inside that window), and every successful
+   refresh stores the new session, which arms the next timer. A
+   failed refresh retries once a minute while the same session is
+   still stored — the designs calls below also refresh-and-retry
+   on a 401 / 403, so a sleeping tab that missed its timer still
+   saves. Client view never initialises auth and never refreshes. */
+function authSessionExpiryMs(){
+  var exp=authSession&&authSession.expires_at;
+  if(exp===null||exp===undefined||exp==="")return 0;
+  var n=+exp;
+  if(isFinite(n)&&n>0)return n>100000000000?n:n*1000;
+  var parsed=Date.parse(String(exp));
+  return isFinite(parsed)?parsed:0;
+}
+function authScheduleRefresh(delayMs){
+  clearTimeout(authRefreshTimer);
+  authRefreshTimer=null;
+  if(typeof clientMode!=="undefined"&&clientMode)return;
+  if(!authSession||!authSession.refresh_token)return;
+  var delay;
+  if(typeof delayMs==="number"&&isFinite(delayMs))delay=delayMs;
+  else{
+    var expiry=authSessionExpiryMs();
+    delay=expiry?expiry-Date.now()-5*60*1000:50*60*1000;
+  }
+  if(delay<1000)delay=1000;
+  if(delay>2147483647)delay=2147483647;
+  authRefreshTimer=setTimeout(function(){
+    authRefreshTimer=null;
+    authRefresh().catch(function(){/* authRefresh arms its own retry */});
+  },delay);
+}
 function authRefresh(){
   var rt=authSession&&authSession.refresh_token;
   if(!rt)return Promise.reject(new Error("no refresh token"));
-  return supaFetch(SUPABASE_URL+"/auth/v1/token?grant_type=refresh_token",{method:"POST",headers:supaHeaders(),body:JSON.stringify({refresh_token:rt})},15000)
-    .then(function(res){return res.json().then(function(d){if(!res.ok||!d.access_token)throw new Error("refresh failed"); return authApplySession(d,rt)})});
+  if(authRefreshInFlight){
+    if(authRefreshInFlightToken===rt)return authRefreshInFlight;
+    /* A refresh for a previous session is still settling; wait
+       for it, then refresh the session that is current now. */
+    return authRefreshInFlight.then(function(){return authRefresh()},function(){return authRefresh()});
+  }
+  var request=supaFetch(SUPABASE_URL+"/auth/v1/token?grant_type=refresh_token",{method:"POST",headers:supaHeaders(),body:JSON.stringify({refresh_token:rt})},15000)
+    .then(function(res){return res.json().then(function(d){
+      if(!res.ok||!d.access_token)throw new Error("refresh failed");
+      /* The account may have signed out (or changed) while the
+         refresh was in flight — never resurrect or overwrite the
+         session that is current now. */
+      if(!authSession||authSession.refresh_token!==rt)throw new Error("refresh superseded");
+      return authApplySession(d,rt);
+    })})
+    .catch(function(err){
+      if(authSession&&authSession.refresh_token===rt)authScheduleRefresh(60000);
+      throw err;
+    });
+  authRefreshInFlight=request;
+  authRefreshInFlightToken=rt;
+  function clearInFlight(){if(authRefreshInFlight===request){authRefreshInFlight=null; authRefreshInFlightToken=null}}
+  request.then(clearInFlight,clearInFlight);
+  return request;
+}
+/* Every public.designs call goes through here: on a 401 / 403 the
+   stored session is refreshed once and the exact same request is
+   retried with the fresh token (the pattern share creation already
+   used). Headers are rebuilt for the retry so the new access token
+   is the one sent; method, body and Prefer stay as the caller set
+   them. Any other result — success, a genuine refusal, or a second
+   401 / 403 after refreshing — is returned to the caller as-is. */
+function designsFetch(url,opts,timeoutMs){
+  opts=opts||{};
+  function attempt(){
+    var next={};
+    Object.keys(opts).forEach(function(k){next[k]=opts[k]});
+    var headers={};
+    Object.keys(opts.headers||{}).forEach(function(k){headers[k]=opts.headers[k]});
+    var fresh=authHeaders();
+    headers.apikey=fresh.apikey;
+    headers.Authorization=fresh.Authorization;
+    if(!headers["Content-Type"])headers["Content-Type"]=fresh["Content-Type"];
+    next.headers=headers;
+    return supaFetch(url,next,timeoutMs);
+  }
+  return attempt().then(function(res){
+    if(res.status!==401&&res.status!==403)return res;
+    if(!authSession||!authSession.refresh_token)return res;
+    return authRefresh().then(function(){return attempt()},function(){return res});
+  });
 }
 /* ── Sign-up profile details ────────────────────────────────────
    The sign-up form's extra fields (Name → display_name, plus
@@ -18110,6 +18235,7 @@ function authEnsureProfile(u){
     if(authProfileReady){
       authSyncGate(false);
       closeAuthDialog();
+      cloudAutosaveOnAuthReady();
     }else authSyncGate(true);
     return authProfileReady;
   }).catch(function(){
@@ -18162,6 +18288,7 @@ function authSubmitProfile(){
     authProfileReady=true; authProfileChecking=false;
     var b=$("btnAccount"); if(b)b.textContent=saved.display_name;
     syncAuthDialog(); authSyncGate(false); closeAuthDialog();
+    cloudAutosaveOnAuthReady();
     toast("Welcome to LUTAS LED.");
   }).catch(function(){
     authProfileError="We couldn't save your account details — check your connection and try again.";
@@ -20524,6 +20651,7 @@ function initAuth(){
   authProfileChecking=true;
   if(authGateApplies())openAuthDialog();
   authSession=stored;
+  authScheduleRefresh();
   authFetchUser().then(function(u){
     /* A stored session belonging to the admin account (left
        over from before the two logins were separated) is never
@@ -20552,8 +20680,97 @@ function initAuth(){
    so the Projects window's New project can ask before discarding
    unsaved changes — and only then. */
 var currentProjectId=null;
+/* Bumped whenever the editor switches to a different design
+   (open / new / local load / Save as / delete current / sign-out),
+   so a save that was already in flight for the previous design
+   can finish in the account without adopting its row into, or
+   marking saved, the design now on screen. */
+var projEpoch=0;
 var projSavedSnap=null;
-function projMarkSaved(){try{projSavedSnap=JSON.stringify(layoutDataObject())}catch(e){projSavedSnap=null} if(autosaveArmed)autosaveClear()}
+/* Design writes (Save, Save as, account auto-save, Duplicate,
+   Rename, Delete) run one at a time, in the order they were
+   asked for. Without this, an auto-save and a manual Save could
+   both look up "no row yet" and create two rows for one design. */
+var designsQueue=Promise.resolve();
+function queueDesignsMutation(fn){
+  var run=designsQueue.then(fn,fn);
+  designsQueue=run.then(function(){},function(){});
+  return run;
+}
+/* The small top-bar save indicator: Unsaved / Saving… /
+   Saved HH:MM / Not saved. Hidden until there is something to
+   say — an untouched layout on sign-in shows nothing and, just
+   as importantly, creates no designs row. */
+var cloudAutosaveT=null;
+var cloudDirtyUserId=null;
+var cloudDirtyEpoch=-1;
+var cloudNotSavedSnap=null;
+var lastCloudSavedAt=null;
+var lastCloudSavedProjectId=null;
+var lastCloudSavedEpoch=-1;
+function saveStateSet(text){
+  if(text!=="Not saved")cloudNotSavedSnap=null;
+  var el=$("saveState");
+  if(!el)return;
+  el.textContent=text||"";
+  el.hidden=!text;
+}
+function saveStateTimeText(when){
+  var d=when instanceof Date?when:new Date(when);
+  if(isNaN(d.getTime()))return "";
+  return ("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2);
+}
+function saveStateSyncClean(){
+  if(currentProjectId&&lastCloudSavedAt&&lastCloudSavedProjectId===currentProjectId&&lastCloudSavedEpoch===projEpoch){
+    saveStateSet("Saved "+saveStateTimeText(lastCloudSavedAt));
+  }else saveStateSet("");
+}
+function saveStateAfterCloudSave(){
+  lastCloudSavedAt=new Date();
+  lastCloudSavedProjectId=currentProjectId;
+  lastCloudSavedEpoch=projEpoch;
+  if(projIsDirty()){
+    /* Edited again while the save was in flight: what is on
+       screen is not what was just saved, so say so and let the
+       account auto-save pick the newer state up. */
+    saveStateSet("Unsaved");
+    cloudAutosaveSchedule();
+  }else saveStateSet("Saved "+saveStateTimeText(lastCloudSavedAt));
+}
+/* Mark a layout state as the saved baseline. With no argument
+   that is the layout on screen now; a completed account save
+   passes the exact data it sent, so edits made while the request
+   was in flight stay dirty (and keep their recovery draft)
+   instead of being marked saved by a save that never saw them. */
+function projMarkSaved(data){
+  try{projSavedSnap=JSON.stringify(data||layoutDataObject())}catch(e){projSavedSnap=null}
+  if(!autosaveArmed)return;
+  var clean=false;
+  try{clean=JSON.stringify(layoutDataObject())===projSavedSnap}catch(e){clean=false}
+  if(clean){autosaveClear(); cloudDirtyUserId=null; cloudDirtyEpoch=-1}
+  else autosaveKeepDraft();
+}
+/* Renaming the open project saves only its title. Update just
+   the title inside the saved baseline, so unsaved layout changes
+   stay unsaved — the old code marked the whole layout saved and
+   cleared the recovery draft on a rename. */
+function projMarkTitleSaved(title){
+  if(projSavedSnap!==null){
+    try{
+      var snap=JSON.parse(projSavedSnap);
+      if(snap&&typeof snap==="object"){snap.project=title; projSavedSnap=JSON.stringify(snap)}
+    }catch(e){}
+  }
+  if(autosaveArmed&&projIsDirty())autosaveKeepDraft();
+  if(!projIsDirty()){
+    lastCloudSavedAt=new Date();
+    lastCloudSavedProjectId=currentProjectId;
+    lastCloudSavedEpoch=projEpoch;
+    cloudDirtyUserId=null;
+    cloudDirtyEpoch=-1;
+    saveStateSet("Saved "+saveStateTimeText(lastCloudSavedAt));
+  }else saveStateSet("Unsaved");
+}
 /* ── AUTOSAVE — reload / crash recovery ──────────────────────────
    The layout itself used to live only in memory (plus the 5-step
    undo history): any reload, crash or accidental tab close lost
@@ -20566,7 +20783,15 @@ function projMarkSaved(){try{projSavedSnap=JSON.stringify(layoutDataObject())}ca
    starting a new one marks the state saved (projMarkSaved above),
    which clears the draft — so the bar only ever appears for work
    that was genuinely never saved. Client view never autosaves:
-   it is a locked, camera-only look at someone else's design. */
+   it is a locked, camera-only look at someone else's design.
+
+   The same real-change signal also drives account auto-save for
+   signed-in users (cloudAutosaveSchedule below): 45 seconds after
+   the last change, the design saves to the account by itself, so
+   hours of work no longer depend on remembering File → Save.
+   Only an actual layout change arms it — signing in to an
+   untouched layout creates no row — and it never runs in client
+   view, signed out, or while the editor is locked. */
 var AUTOSAVE_KEY="lutasLED.autosave.v1";
 var autosaveT=null;
 /* Armed only once the boot recovery check (bottom of this script)
@@ -20583,59 +20808,209 @@ function autosaveWrite(){
     localStorage.setItem(AUTOSAVE_KEY,JSON.stringify({savedAt:Date.now(),data:layoutDataObject()}));
   }catch(e){/* store full / unavailable — recovery is best-effort, editing never blocks on it */}
 }
-function scheduleAutosave(){if(clientMode)return; clearTimeout(autosaveT); autosaveT=setTimeout(autosaveWrite,700)}
+/* Keep the recovery draft for the work on screen, writing it now
+   if it is dirty. Used on every account-save failure: a failed
+   save (even one that fell back to a .ledx download) must never
+   clear the draft or mark the layout saved — only a real account
+   save does that. A clean layout leaves any existing draft
+   exactly as it was. */
+function autosaveKeepDraft(){
+  if(clientMode||projSavedSnap===null)return;
+  try{
+    if(projIsDirty())localStorage.setItem(AUTOSAVE_KEY,JSON.stringify({savedAt:Date.now(),data:layoutDataObject()}));
+  }catch(e){}
+}
+function cloudAutosaveEligible(){
+  return !clientMode&&!isClientViewRequest()&&!authAdminVisible()
+    &&!!(authUser&&authUser.id&&authProfileReady)
+    &&!!(authSession&&(authSession.access_token||authSession.refresh_token))
+    &&!authEditorLocked();
+}
+function cloudAutosaveCancel(){
+  clearTimeout(cloudAutosaveT);
+  cloudAutosaveT=null;
+}
+function cloudAutosaveSchedule(delayMs){
+  if(clientMode)return;
+  cloudAutosaveCancel();
+  var epoch=projEpoch;
+  cloudAutosaveT=setTimeout(function(){
+    cloudAutosaveT=null;
+    if(epoch!==projEpoch)return;
+    if(!projIsDirty()){saveStateSyncClean(); return}
+    if(cloudAutosaveEligible())cloudSaveDesign({auto:true});
+    else if(authUser&&authUser.id&&!authProfileReady)cloudAutosaveSchedule(5000);
+  },typeof delayMs==="number"?delayMs:45000);
+}
+/* Sign-in finishing must not, by itself, save anything: only
+   work this same account already changed in this tab (recorded
+   in cloudDirtyUserId) is picked up. An untouched layout, or a
+   previous user's leftover layout, creates no row. */
+function cloudAutosaveOnAuthReady(){
+  if(!cloudAutosaveEligible()||cloudDirtyUserId!==authUser.id||!projIsDirty())return;
+  saveStateSet("Unsaved");
+  /* Only auto-save when the design identity is the one the
+     changes were made under. After a sign-out / sign-in the open
+     row is no longer adopted, so auto-saving could duplicate the
+     project instead of updating it — the draft and the Unsaved
+     indicator stay, and manual Save re-adopts by title. */
+  if(cloudDirtyEpoch===projEpoch)cloudAutosaveSchedule(5000);
+}
+function scheduleAutosave(){
+  if(clientMode)return;
+  clearTimeout(autosaveT);
+  autosaveT=setTimeout(autosaveWrite,700);
+  if(projIsDirty()){
+    var keepNotSaved=false;
+    if(cloudAutosaveEligible()){
+      cloudDirtyUserId=authUser.id;
+      cloudDirtyEpoch=projEpoch;
+      /* The gesture that pressed Save can finish (history close)
+         after the failure already reported Not saved, with no
+         newer change — keep Not saved and its retry timer then.
+         A genuinely newer change flips back to Unsaved. */
+      try{keepNotSaved=!!cloudNotSavedSnap&&JSON.stringify(layoutDataObject())===cloudNotSavedSnap}catch(e){keepNotSaved=false}
+      if(!keepNotSaved)saveStateSet("Unsaved");
+    }
+    if(!keepNotSaved)cloudAutosaveSchedule();
+  }else{
+    cloudAutosaveCancel();
+    cloudDirtyUserId=null;
+    cloudDirtyEpoch=-1;
+    saveStateSyncClean();
+  }
+}
 window.addEventListener("beforeunload",function(){autosaveWrite()});
 function projIsDirty(){
   if(projSavedSnap===null){projMarkSaved(); return false}
   try{return JSON.stringify(layoutDataObject())!==projSavedSnap}catch(e){return false}
 }
-function cloudSaveDesign(){
-  if(!authUser){if(saveJson())projMarkSaved(); return}
-  var title=((state.project||"").trim()||"Untitled design");
+/* File → Save / Ctrl+S (manual) and account auto-save share this
+   one path, so they can never disagree about which row a design
+   lives in: the open row when there is one; manual Save then
+   falls back to the row with this title for this user (its
+   long-standing behaviour), while auto-save creates a fresh row
+   rather than overwriting a same-title project unasked. Either
+   way the row is adopted as currentProjectId exactly once,
+   inside the designs queue.
+   Manual behaviour is unchanged (toast, .ledx fallback on
+   failure); auto-save is silent apart from the indicator, never
+   downloads anything, and retries a minute after a failure. */
+function cloudSaveDesign(opts){
+  opts=opts||{};
+  var auto=!!opts.auto;
+  if(!authUser||!authUser.id){
+    if(!auto&&saveJson())projMarkSaved();
+    return Promise.resolve(false);
+  }
+  if(auto&&!cloudAutosaveEligible())return Promise.resolve(false);
   var data=layoutDataObject();
+  var snap=null;
+  try{snap=JSON.stringify(data)}catch(e){snap=null}
+  if(auto&&snap!==null&&snap===projSavedSnap)return Promise.resolve(false);
+  var job={
+    auto:auto,
+    userId:authUser.id,
+    epoch:projEpoch,
+    title:((state.project||"").trim()||"Untitled design"),
+    data:data,
+    snap:snap
+  };
+  saveStateSet("Saving…");
+  return queueDesignsMutation(function(){return cloudSaveDesignNow(job)});
+}
+function cloudSaveDesignNow(job){
+  if(!authUser||authUser.id!==job.userId)return Promise.resolve(false);
+  if(job.auto&&job.epoch===projEpoch&&currentProjectId&&job.snap!==null&&job.snap===projSavedSnap){
+    saveStateSyncClean();
+    return Promise.resolve(true);
+  }
   var now=new Date().toISOString();
   function saved(id){
-    if(id)currentProjectId=id;
-    projMarkSaved();
-    toast("Saved to your account: \u201C"+title+"\u201D.");
-    if($("projectsModal").classList.contains("open"))loadProjectsList();
+    if(job.epoch===projEpoch&&authUser&&authUser.id===job.userId){
+      currentProjectId=id;
+      projMarkSaved(job.data);
+      saveStateAfterCloudSave();
+      if(!job.auto){
+        try{if($("projectsModal").classList.contains("open"))loadProjectsList()}catch(e){}
+      }
+    }
+    if(!job.auto)toast("Saved to your account: \u201C"+job.title+"\u201D.");
+    return true;
   }
   function fail(){
-    /* The fallback is a .ledx download — VIP / VVIP only. Below VIP
-       the work is NOT lost: it stays in the browser autosave draft. */
+    if(job.epoch!==projEpoch||!authUser||authUser.id!==job.userId){
+      if(!job.auto)toast("Couldn't save to your account: \u201C"+job.title+"\u201D.");
+      return false;
+    }
+    /* The account save did not happen: keep the recovery draft,
+       stay unsaved, and let auto-save retry shortly. The .ledx
+       fallback below is only a backup copy — it no longer marks
+       the layout saved or clears the draft. */
+    autosaveKeepDraft();
+    try{cloudNotSavedSnap=JSON.stringify(layoutDataObject())}catch(e){cloudNotSavedSnap=job.snap}
+    saveStateSet("Not saved");
+    cloudAutosaveSchedule(60000);
+    if(job.auto)return false;
     if(planCanLedx()){
       toast("Couldn't save to your account — saving the .ledx file instead.");
-      if(saveJson())projMarkSaved();
+      saveJson();
     }else{
       toast(BETA_MODE?"Couldn't save to your account — your latest work is kept in this browser's autosave draft.":"Couldn't save to your account, and downloading a .ledx copy needs VIP — your latest work is kept in this browser's autosave draft.");
       openPlanModal();
     }
+    return false;
   }
-  if(currentProjectId){
-    supaFetch(SUPABASE_URL+"/rest/v1/designs?id=eq."+encodeURIComponent(currentProjectId),{method:"PATCH",headers:authHeaders({"Prefer":"return=minimal"}),body:JSON.stringify({title:title,layout:data,updated_at:now})},20000)
-      .then(function(res){if(!res.ok)throw new Error("save "+res.status); saved(currentProjectId)})
-      .catch(fail);
-    return;
-  }
-  var find=SUPABASE_URL+"/rest/v1/designs?owner_id=eq."+encodeURIComponent(authUser.id)+"&title=eq."+encodeURIComponent(title)+"&select=id";
-  supaFetch(find,{method:"GET",headers:authHeaders()},15000).then(function(res){
-    if(!res.ok)throw new Error("lookup "+res.status);
-    return res.json();
-  }).then(function(rows){
-    var existing=(Array.isArray(rows)&&rows.length)?rows[0]:null;
-    if(existing){
-      return supaFetch(SUPABASE_URL+"/rest/v1/designs?id=eq."+encodeURIComponent(existing.id),{method:"PATCH",headers:authHeaders({"Prefer":"return=minimal"}),body:JSON.stringify({layout:data,updated_at:now})},20000)
-        .then(function(res){if(!res.ok)throw new Error("save "+res.status); saved(existing.id)});
-    }
-    return supaFetch(SUPABASE_URL+"/rest/v1/designs",{method:"POST",headers:authHeaders({"Prefer":"return=representation"}),body:JSON.stringify({owner_id:authUser.id,title:title,layout:data,updated_at:now})},20000)
+  function patchRow(id,includeTitle){
+    var body={layout:job.data,updated_at:now};
+    if(includeTitle)body.title=job.title;
+    /* return=representation + select=id: a PATCH that matched no
+       row (deleted elsewhere, or refused by row security) comes
+       back as an empty list and must take the failure path, not
+       report "Saved". */
+    return designsFetch(SUPABASE_URL+"/rest/v1/designs?id=eq."+encodeURIComponent(id)+"&select=id",{method:"PATCH",headers:authHeaders({"Prefer":"return=representation"}),body:JSON.stringify(body)},20000)
       .then(function(res){
         if(!res.ok)throw new Error("save "+res.status);
-        return res.json().then(function(rows2){
-          var row=(Array.isArray(rows2)&&rows2.length)?rows2[0]:null;
-          saved(row?row.id:null);
-        });
+        return res.json();
+      }).then(function(rows){
+        var row=(Array.isArray(rows)&&rows.length)?rows[0]:null;
+        if(!row||!row.id)throw new Error("save no row");
+        return saved(row.id);
       });
-  }).catch(fail);
+  }
+  function postRow(){
+    return designsFetch(SUPABASE_URL+"/rest/v1/designs?select=id",{method:"POST",headers:authHeaders({"Prefer":"return=representation"}),body:JSON.stringify({owner_id:job.userId,title:job.title,layout:job.data,updated_at:now})},20000)
+      .then(function(res){
+        if(!res.ok)throw new Error("save "+res.status);
+        return res.json();
+      }).then(function(rows){
+        var row=(Array.isArray(rows)&&rows.length)?rows[0]:null;
+        if(!row||!row.id)throw new Error("save no row");
+        return saved(row.id);
+      });
+  }
+  var targetId=(job.epoch===projEpoch?currentProjectId:null);
+  var work;
+  if(targetId){
+    work=patchRow(targetId,true);
+  }else if(job.auto){
+    /* Auto-save with no open row always creates its own row and
+       adopts it. It must never look up by title like manual Save
+       does: a fresh layout still carrying a default title could
+       otherwise overwrite an older account project of that title
+       without the user ever pressing Save. */
+    work=postRow();
+  }else{
+    var find=SUPABASE_URL+"/rest/v1/designs?owner_id=eq."+encodeURIComponent(job.userId)+"&title=eq."+encodeURIComponent(job.title)+"&select=id";
+    work=designsFetch(find,{method:"GET",headers:authHeaders()},15000).then(function(res){
+      if(!res.ok)throw new Error("lookup "+res.status);
+      return res.json();
+    }).then(function(rows){
+      var existing=(Array.isArray(rows)&&rows.length)?rows[0]:null;
+      return existing?patchRow(existing.id,false):postRow();
+    });
+  }
+  return work.catch(fail);
 }
 /* ── Projects window ────────────────────────────────────────────
    One window for projects: File → Projects…, the top-bar Projects
@@ -20746,6 +21121,9 @@ function startNewProject(){
   state.displays=[makeDisplay({name:"Screen 1"})]; state.selId=state.displays[0].id; state.selCab=null; state.modifiers=[]; selModId=null; state.layoutLink="independent"; syncLayoutLinkUI();
   state.project="Untitled design"; $("projectName").value="Untitled design";
   currentProjectId=null;
+  projEpoch++;
+  cloudAutosaveCancel();
+  saveStateSet("");
   render(); fitView();
   showScreenDetail("New project — press the ＋ buttons on its sides to add more screens.");
   projMarkSaved();
@@ -20779,7 +21157,7 @@ function loadProjectsList(){
   if(note)note.textContent="Loading your projects…";
   empty.hidden=true; noMatch.hidden=true; grid.innerHTML="";
   var url=SUPABASE_URL+"/rest/v1/designs?owner_id=eq."+encodeURIComponent(authUser.id)+"&order=updated_at.desc&select=id,title,updated_at,layout,thumbnail";
-  supaFetch(url,{method:"GET",headers:authHeaders()},20000).then(function(res){
+  designsFetch(url,{method:"GET",headers:authHeaders()},20000).then(function(res){
     if(!res.ok)throw new Error("list "+res.status);
     return res.json();
   }).then(function(rows){
@@ -20841,18 +21219,38 @@ function projOpenProject(r){
   lay.project=r.title||"Untitled design";
   if(applyLoadedLayout(lay)){
     currentProjectId=r.id;
+    projEpoch++;
+    cloudAutosaveCancel();
     projMarkSaved();
+    var openedAt=r.updated_at?new Date(r.updated_at):null;
+    if(openedAt&&!isNaN(openedAt.getTime())){
+      lastCloudSavedAt=openedAt;
+      lastCloudSavedProjectId=r.id;
+      lastCloudSavedEpoch=projEpoch;
+      saveStateSet("Saved "+saveStateTimeText(openedAt));
+    }else saveStateSet("");
     closeProjectsWindow(); closeMenus();
     toast("Opened project: \u201C"+(r.title||"Untitled design")+"\u201D.");
   }
 }
 function projDuplicateProject(r){
   if(!authUser)return;
+  var userId=authUser.id;
   var title=(r.title||"Untitled design")+" copy";
-  var now=new Date().toISOString();
-  supaFetch(SUPABASE_URL+"/rest/v1/designs",{method:"POST",headers:authHeaders({"Prefer":"return=minimal"}),body:JSON.stringify({owner_id:authUser.id,title:title,layout:r.layout||null,thumbnail:(typeof r.thumbnail==="string"?r.thumbnail:null),updated_at:now})},20000)
-    .then(function(res){if(!res.ok)throw new Error("duplicate "+res.status); toast("Duplicated as \u201C"+title+"\u201D."); loadProjectsList()})
-    .catch(function(){toast("Couldn't duplicate that project — try again.")});
+  return queueDesignsMutation(function(){
+    if(!authUser||authUser.id!==userId)throw new Error("duplicate account changed");
+    var now=new Date().toISOString();
+    return designsFetch(SUPABASE_URL+"/rest/v1/designs?select=id",{method:"POST",headers:authHeaders({"Prefer":"return=representation"}),body:JSON.stringify({owner_id:userId,title:title,layout:r.layout||null,thumbnail:(typeof r.thumbnail==="string"?r.thumbnail:null),updated_at:now})},20000)
+      .then(function(res){
+        if(!res.ok)throw new Error("duplicate "+res.status);
+        return res.json();
+      }).then(function(rows){
+        if(!Array.isArray(rows)||!rows.length||!rows[0].id)throw new Error("duplicate no row");
+        toast("Duplicated as \u201C"+title+"\u201D.");
+        loadProjectsList();
+        return true;
+      });
+  }).catch(function(){toast("Couldn't duplicate that project — try again."); return false});
 }
 function projStartRename(r,titleEl){
   if(!titleEl||titleEl.querySelector("input"))return;
@@ -20867,15 +21265,22 @@ function projStartRename(r,titleEl){
     if(finished)return; finished=true;
     var val=(input.value||"").trim();
     if(!commit||!val||val===old){renderProjectsGrid(); return}
-    supaFetch(SUPABASE_URL+"/rest/v1/designs?id=eq."+encodeURIComponent(r.id),{method:"PATCH",headers:authHeaders({"Prefer":"return=minimal"}),body:JSON.stringify({title:val,updated_at:new Date().toISOString()})},15000)
-      .then(function(res){
-        if(!res.ok)throw new Error("rename "+res.status);
-        r.title=val;
-        if(r.id===currentProjectId){state.project=val; $("projectName").value=val; projMarkSaved(); render()}
-        toast("Renamed to \u201C"+val+"\u201D.");
-        renderProjectsGrid();
-      })
-      .catch(function(){toast("Couldn't rename that project — try again."); renderProjectsGrid()});
+    var userId=authUser&&authUser.id;
+    queueDesignsMutation(function(){
+      if(!authUser||authUser.id!==userId)throw new Error("rename account changed");
+      return designsFetch(SUPABASE_URL+"/rest/v1/designs?id=eq."+encodeURIComponent(r.id)+"&select=id",{method:"PATCH",headers:authHeaders({"Prefer":"return=representation"}),body:JSON.stringify({title:val,updated_at:new Date().toISOString()})},15000)
+        .then(function(res){
+          if(!res.ok)throw new Error("rename "+res.status);
+          return res.json();
+        }).then(function(rows){
+          if(!Array.isArray(rows)||!rows.length||!rows[0].id)throw new Error("rename no row");
+          r.title=val;
+          if(r.id===currentProjectId){state.project=val; $("projectName").value=val; projMarkTitleSaved(val); render()}
+          toast("Renamed to \u201C"+val+"\u201D.");
+          renderProjectsGrid();
+          return true;
+        });
+    }).catch(function(){toast("Couldn't rename that project — try again."); renderProjectsGrid(); return false});
   }
   input.addEventListener("keydown",function(ev){
     if(ev.key==="Enter"){ev.preventDefault(); finish(true)}
@@ -20889,14 +21294,26 @@ function projDeleteProject(r){
   var title=r.title||"Untitled design";
   projConfirm("Delete this project?","\u201C"+title+"\u201D will be deleted from your account. This can't be undone.","Delete").then(function(ok){
     if(!ok)return;
-    supaFetch(SUPABASE_URL+"/rest/v1/designs?id=eq."+encodeURIComponent(r.id),{method:"DELETE",headers:authHeaders({"Prefer":"return=minimal"})},15000)
-      .then(function(res){
-        if(!res.ok)throw new Error("delete "+res.status);
-        if(r.id===currentProjectId)currentProjectId=null;
-        toast("Deleted project: \u201C"+title+"\u201D.");
-        loadProjectsList();
-      })
-      .catch(function(){toast("Couldn't delete that project — try again.")});
+    var userId=authUser&&authUser.id;
+    return queueDesignsMutation(function(){
+      if(!authUser||authUser.id!==userId)throw new Error("delete account changed");
+      return designsFetch(SUPABASE_URL+"/rest/v1/designs?id=eq."+encodeURIComponent(r.id)+"&select=id",{method:"DELETE",headers:authHeaders({"Prefer":"return=representation"})},15000)
+        .then(function(res){
+          if(!res.ok)throw new Error("delete "+res.status);
+          return res.json();
+        }).then(function(rows){
+          if(!Array.isArray(rows)||!rows.length||!rows[0].id)throw new Error("delete no row");
+          if(r.id===currentProjectId){
+            currentProjectId=null;
+            projEpoch++;
+            cloudAutosaveCancel();
+            saveStateSet("Unsaved");
+          }
+          toast("Deleted project: \u201C"+title+"\u201D.");
+          loadProjectsList();
+          return true;
+        });
+    }).catch(function(){toast("Couldn't delete that project — try again."); loadProjectsList(); return false});
   });
 }
 /* Projects window wiring — skipped entirely in client view, whose
@@ -22163,7 +22580,7 @@ $("fileLoad").addEventListener("change",function(){
   var f=this.files[0]; if(!f)return;
   var rd=new FileReader();
   rd.onload=function(){
-    try{if(applyLoadedLayout(JSON.parse(rd.result))){currentProjectId=null; projMarkSaved()}}
+    try{if(applyLoadedLayout(JSON.parse(rd.result))){currentProjectId=null; projEpoch++; cloudAutosaveCancel(); saveStateSet(""); projMarkSaved()}}
     catch(e){toast("That file could not be read as a .ledx layout file.")}
   };
   rd.readAsText(f); this.value="";
@@ -22179,7 +22596,7 @@ window.addEventListener("drop",function(ev){
   if(!f||!/\.(ledx|json)$/i.test(f.name||""))return;
   var rd=new FileReader();
   rd.onload=function(){
-    try{if(applyLoadedLayout(JSON.parse(rd.result))){currentProjectId=null; projMarkSaved()}}
+    try{if(applyLoadedLayout(JSON.parse(rd.result))){currentProjectId=null; projEpoch++; cloudAutosaveCancel(); saveStateSet(""); projMarkSaved()}}
     catch(e){toast("That file could not be read as a .ledx layout file.")}
   };
   rd.readAsText(f);
@@ -30352,7 +30769,7 @@ if(!clientMode){
   });
   $("autosaveDiscard").addEventListener("click",function(){
     bar.hidden=true;
-    autosaveClear(); projMarkSaved();
+    autosaveClear(); cloudAutosaveCancel(); saveStateSet(""); projMarkSaved();
     toast("Recovered draft discarded — this fresh layout is the saved state now.");
   });
 })();
